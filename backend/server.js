@@ -5204,6 +5204,413 @@ app.post("/use-ticket", checkAdmin, async (req, res) => {
 
 
 
+// =====================================================
+// TRIBAL RHYTHM COMPETITION REGISTRATION PAYMENT
+// Fixed registration fee: ₹100
+// =====================================================
+
+const COMPETITION_FEE = 100;
+
+const competitionLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: 10,
+    standardHeaders: true,
+    legacyHeaders: false
+});
+
+// Verify Firebase user ID token
+const verifyFirebaseUser = async (req, res, next) => {
+    try {
+        const authHeader = req.headers.authorization || "";
+
+        if (!authHeader.startsWith("Bearer ")) {
+            return res.status(401).json({
+                success: false,
+                message: "Login required"
+            });
+        }
+
+        const token = authHeader.substring(7).trim();
+        const decoded = await admin.auth().verifyIdToken(token);
+
+        req.user = decoded;
+        next();
+
+    } catch (error) {
+        return res.status(401).json({
+            success: false,
+            message: "Invalid login session"
+        });
+    }
+};
+
+
+// CREATE COMPETITION PAYMENT ORDER
+app.post(
+    "/create-competition-order",
+    competitionLimiter,
+    verifyFirebaseUser,
+    async (req, res) => {
+
+        try {
+            const uid = req.user.uid;
+
+            const name = String(req.body.name || "")
+                .trim()
+                .slice(0, 100);
+
+            const mobile = normalizeMobile(req.body.mobile);
+
+            const age = Number(req.body.age);
+
+            const village = String(req.body.village || "")
+                .trim()
+                .slice(0, 100);
+
+            const category = String(req.body.category || "").trim();
+
+            const allowedCategories = [
+                "Solo Dance",
+                "Group Dance",
+                "Traditional Song"
+            ];
+
+            if (name.length < 3) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Enter a valid name"
+                });
+            }
+
+            if (!/^[6-9]\d{9}$/.test(mobile)) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Invalid mobile number"
+                });
+            }
+
+            if (!Number.isInteger(age) || age < 5 || age > 100) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Invalid age"
+                });
+            }
+
+            if (!village || !allowedCategories.includes(category)) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Enter village and select a valid category"
+                });
+            }
+
+            const email = normalizeEmail(req.user.email);
+
+            if (!isValidEmail(email)) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Verified account email is required"
+                });
+            }
+
+            // Server-generated registration ID
+            const registrationId =
+                "TR-COMP-" +
+                Date.now() +
+                "-" +
+                crypto.randomBytes(3).toString("hex").toUpperCase();
+
+            // Server-controlled amount: ₹100
+            const order = await razorpay.orders.create({
+                amount: COMPETITION_FEE * 100,
+                currency: "INR",
+                receipt: registrationId,
+                notes: {
+                    product: "Tribal Rhythm Competition Registration",
+                    uid,
+                    registrationId
+                }
+            });
+
+            // Save pending order details only.
+            // This is NOT a confirmed registration.
+            await db.collection("competition_pending_orders")
+                .doc(order.id)
+                .set({
+                    uid,
+                    registrationId,
+                    name,
+                    mobile,
+                    age,
+                    village,
+                    category,
+                    email,
+                    amount: COMPETITION_FEE,
+                    amountPaise: COMPETITION_FEE * 100,
+                    currency: "INR",
+                    orderId: order.id,
+                    paymentStatus: "created",
+                    createdAt: admin.firestore.Timestamp.now()
+                });
+
+            return res.status(200).json({
+                success: true,
+                orderId: order.id,
+                registrationId,
+                amount: order.amount,
+                currency: order.currency,
+                key: process.env.RAZORPAY_KEY_ID
+            });
+
+        } catch (error) {
+            console.error(
+                "CREATE COMPETITION ORDER ERROR:",
+                error.response?.data || error.message
+            );
+
+            return res.status(500).json({
+                success: false,
+                message: "Unable to create competition payment"
+            });
+        }
+    }
+);
+
+
+// VERIFY COMPETITION PAYMENT AND SAVE REGISTRATION
+app.post(
+    "/verify-competition-payment",
+    competitionLimiter,
+    verifyFirebaseUser,
+    async (req, res) => {
+
+        try {
+            const uid = req.user.uid;
+
+            const orderId = String(
+                req.body.razorpay_order_id || ""
+            ).trim();
+
+            const paymentId = String(
+                req.body.razorpay_payment_id || ""
+            ).trim();
+
+            const signature = String(
+                req.body.razorpay_signature || ""
+            ).trim();
+
+            if (!orderId || !paymentId || !signature) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Missing payment details"
+                });
+            }
+
+            const pendingRef = db
+                .collection("competition_pending_orders")
+                .doc(orderId);
+
+            const pendingSnap = await pendingRef.get();
+
+            if (!pendingSnap.exists) {
+                return res.status(404).json({
+                    success: false,
+                    message: "Competition order not found"
+                });
+            }
+
+            const pending = pendingSnap.data();
+
+            // Order must belong to the signed-in Firebase user
+            if (pending.uid !== uid) {
+                return res.status(403).json({
+                    success: false,
+                    message: "Order does not belong to this user"
+                });
+            }
+
+            if (
+                pending.amount !== COMPETITION_FEE ||
+                pending.amountPaise !== COMPETITION_FEE * 100
+            ) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Invalid registration amount"
+                });
+            }
+
+            // Verify Razorpay signature
+            const signatureBody = orderId + "|" + paymentId;
+
+            const expectedSignature = crypto
+                .createHmac("sha256", process.env.RAZORPAY_KEY_SECRET)
+                .update(signatureBody)
+                .digest("hex");
+
+            const expectedBuffer = Buffer.from(expectedSignature, "hex");
+            const receivedBuffer = Buffer.from(signature, "hex");
+
+            if (
+                receivedBuffer.length !== expectedBuffer.length ||
+                !crypto.timingSafeEqual(expectedBuffer, receivedBuffer)
+            ) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Invalid payment signature"
+                });
+            }
+
+            // Fetch actual payment and order from Razorpay
+            const payment = await razorpay.payments.fetch(paymentId);
+            const order = await razorpay.orders.fetch(orderId);
+
+            if (
+                payment.order_id !== orderId ||
+                order.id !== orderId
+            ) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Payment order mismatch"
+                });
+            }
+
+            if (
+                Number(payment.amount) !== COMPETITION_FEE * 100 ||
+                Number(order.amount) !== COMPETITION_FEE * 100 ||
+                payment.currency !== "INR" ||
+                order.currency !== "INR"
+            ) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Payment amount or currency mismatch"
+                });
+            }
+
+            if (
+                payment.status !== "captured" ||
+                order.status !== "paid"
+            ) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Payment is not captured yet"
+                });
+            }
+
+            if (
+                order.notes?.uid !== uid ||
+                order.notes?.registrationId !== pending.registrationId
+            ) {
+                return res.status(400).json({
+                    success: false,
+                    message: "Order details mismatch"
+                });
+            }
+
+            const registrationRef = db
+                .collection("competition_registrations")
+                .doc(pending.registrationId);
+
+            const paymentRef = db
+                .collection("competition_payment_events")
+                .doc(paymentId);
+
+            // Atomic duplicate protection and registration save
+            const result = await db.runTransaction(async transaction => {
+
+                const paymentSnap = await transaction.get(paymentRef);
+                const freshPendingSnap = await transaction.get(pendingRef);
+
+                if (paymentSnap.exists) {
+                    const saved = paymentSnap.data();
+
+                    if (saved.uid !== uid || saved.orderId !== orderId) {
+                        throw new Error("Payment already used");
+                    }
+
+                    return {
+                        alreadyProcessed: true,
+                        registrationId: saved.registrationId
+                    };
+                }
+
+                if (!freshPendingSnap.exists) {
+                    throw new Error("Pending order not found");
+                }
+
+                const freshPending = freshPendingSnap.data();
+
+                if (freshPending.uid !== uid) {
+                    throw new Error("User mismatch");
+                }
+
+                const now = admin.firestore.Timestamp.now();
+
+                transaction.set(registrationRef, {
+                    registrationId: freshPending.registrationId,
+                    uid,
+                    name: freshPending.name,
+                    mobile: freshPending.mobile,
+                    email: freshPending.email,
+                    age: freshPending.age,
+                    village: freshPending.village,
+                    category: freshPending.category,
+                    amount: COMPETITION_FEE,
+                    currency: "INR",
+                    orderId,
+                    paymentId,
+                    paymentStatus: "paid",
+                    registrationStatus: "confirmed",
+                    createdAt: now
+                });
+
+                transaction.create(paymentRef, {
+                    paymentId,
+                    orderId,
+                    registrationId: freshPending.registrationId,
+                    uid,
+                    amount: COMPETITION_FEE,
+                    currency: "INR",
+                    status: "paid",
+                    createdAt: now
+                });
+
+                transaction.update(pendingRef, {
+                    paymentStatus: "paid",
+                    verifiedAt: now,
+                    paymentId
+                });
+
+                return {
+                    alreadyProcessed: false,
+                    registrationId: freshPending.registrationId
+                };
+            });
+
+            return res.status(200).json({
+                success: true,
+                verified: true,
+                alreadyProcessed: result.alreadyProcessed,
+                registrationId: result.registrationId,
+                amount: COMPETITION_FEE,
+                message: "Competition registration confirmed"
+            });
+
+        } catch (error) {
+            console.error(
+                "VERIFY COMPETITION PAYMENT ERROR:",
+                error.response?.data || error.message
+            );
+
+            return res.status(500).json({
+                success: false,
+                message: "Payment verification failed"
+            });
+        }
+    }
+);
+
+
+
+
 // ================= ROOT =================
 app.get("/", (req, res) => {
     res.send("Tribal Rhythm API Running 🚀");
